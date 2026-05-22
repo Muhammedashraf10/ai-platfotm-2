@@ -1,0 +1,85 @@
+services:
+  # ============================================
+  # Qdrant Vector Database
+  # ============================================
+  qdrant:
+    image: qdrant/qdrant:v1.12.4
+    container_name: cash-ai-qdrant
+    restart: unless-stopped
+    ports:
+      - "6333:6333"   # REST API
+      - "6334:6334"   # gRPC
+    volumes:
+      - ./data/qdrant:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__GRPC_PORT=6334
+    healthcheck:
+      disable: true
+
+  # ============================================
+  # vLLM - Serving Qwen2.5-7B-Instruct
+  # L4 GPU (23GB VRAM) — 7B FP16 ~14GB, plenty of KV cache headroom
+  # ============================================
+  vllm:
+    image: vllm/vllm-openai:v0.8.3
+    container_name: cash-ai-vllm
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - /opt/dlami/nvme/huggingface:/root/.cache/huggingface
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    command: >
+      --model Qwen/Qwen2.5-7B-Instruct
+      --dtype float16
+      --max-model-len 8192
+      --gpu-memory-utilization 0.90
+      --max-num-seqs 16
+      --host 0.0.0.0
+      --port 8000
+      --trust-remote-code
+      --enforce-eager
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 300s
+    depends_on:
+      qdrant:
+        condition: service_started
+
+  # ============================================
+  # Cash AI Application (RAG + Guardrails)
+  # ============================================
+  cashai-app:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    container_name: cash-ai-app
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./docs:/app/docs:ro
+      - ./guardrails_config:/app/guardrails_config:ro
+    environment:
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - VLLM_BASE_URL=http://vllm:8000/v1
+      - MODEL_NAME=Qwen/Qwen2.5-7B-Instruct
+      - COLLECTION_NAME=cash_ai_docs
+      - EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
+    depends_on:
+      qdrant:
+        condition: service_started
+      vllm:
+        condition: service_started

@@ -1,0 +1,27 @@
+models:
+  - type: main
+    engine: openai
+    parameters:
+      openai_api_base: "http://vllm:8000/v1"
+      openai_api_key: "not-needed"
+      model_name: "google/gemma-3-27b-it"
+
+instructions:
+  - type: general
+    content: |
+      You are the Cash AI assistant. You ONLY answer questions based on the
+      provided document context about Mobile Money and related operations.
+      If the answer is not found in the context, say you don't have that information.
+      Do not make up answers. Do not discuss topics unrelated to the documents.
+      Be professional, concise, and helpful.
+
+rails:
+  input:
+    flows:
+      - check topic relevance
+      - check jailbreak attempts
+
+  output:
+    flows:
+      - check response relevance
+      - check hallucination
