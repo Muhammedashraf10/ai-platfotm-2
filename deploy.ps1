@@ -9,7 +9,7 @@
 $ErrorActionPreference = "Stop"
 
 # Configuration
-$EC2_IP = "34.232.44.24"
+$EC2_IP = "44.200.205.9"
 $PEM_FILE = "My-POC2.pem"
 $EC2_USER = "ubuntu"
 $REMOTE_DIR = "/opt/cash-ai"
