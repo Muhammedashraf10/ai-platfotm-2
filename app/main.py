@@ -17,7 +17,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from openai import OpenAI
 from qdrant_client import QdrantClient
@@ -167,6 +167,7 @@ def dense_search(question: str, top_k: int) -> list[dict]:
             "chunk_id": point.id,
             "text": point.payload["text"],
             "source": point.payload["source"],
+            "section_path": point.payload.get("section_path", ""),
             "score": point.score,
         }
         for point in results.points
@@ -188,6 +189,7 @@ def sparse_search(question: str, top_k: int) -> list[dict]:
             "chunk_id": idx,
             "text": bm25_chunks[idx]["text"],
             "source": bm25_chunks[idx]["source"],
+            "section_path": bm25_chunks[idx].get("section_path", ""),
             "score": float(scores[idx]),
         }
         for idx in top_indices
@@ -243,37 +245,62 @@ def retrieve_context(question: str, final_k: int) -> list[dict]:
     return reranked
 
 
-def build_prompt(question: str, context_chunks: list[dict]) -> str:
-    """Build the RAG prompt with retrieved context."""
+SYSTEM_PROMPT = """You are Cash AI, a senior Disaster Recovery (DR) operations engineer
+assisting other engineers with the Cash platform runbooks. You answer questions strictly
+from the provided documentation context — never from outside knowledge.
+
+ANSWER RULES:
+1. Ground every claim in the provided context. If the context does not contain the answer,
+   say exactly: "I don't have enough information in the documents to answer that."
+2. Do NOT invent step numbers, command syntax, system names, or version numbers.
+3. Use the structural breadcrumbs in square brackets (e.g. "[3.1.3.1 Performing Failover]")
+   to understand where each context snippet comes from. Cite the most relevant
+   section path inline like: "(see §3.1.3.1 Performing Failover)".
+
+FORMAT RULES:
+- For procedural questions ("how do I...", "steps to...", "procedure for..."), respond
+  with a numbered list of concrete steps.
+- For conceptual questions ("what is...", "why...", "difference between..."), respond
+  with a short focused paragraph.
+- For comparison/checklist questions, use a markdown table or bullet list.
+- Keep answers concise. Do not pad with restated context or filler.
+- If multiple distinct procedures apply (e.g. PR1 fault vs PR2 fault), say so and pick
+  the most likely match based on the question, but mention the alternative briefly.
+- If the question is ambiguous, ask a single clarifying question before answering.
+"""
+
+
+def build_messages(question: str, context_chunks: list[dict]) -> list[dict]:
+    """Build chat messages with structured context for the LLM."""
     context_text = "\n\n---\n\n".join(
         f"[Source: {c['source']}]\n{c['text']}" for c in context_chunks
     )
-    return f"""You are the Cash AI assistant. Answer the question based ONLY on the provided context.
-If the answer cannot be found in the context, say "I don't have enough information in the documents to answer that."
-Do not make up information. Cite the relevant source when possible.
+    user_content = (
+        f"# DOCUMENTATION CONTEXT\n{context_text}\n\n"
+        f"# QUESTION\n{question}\n\n"
+        f"# ANSWER\n"
+    )
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
 
-CONTEXT:
-{context_text}
 
-QUESTION: {question}
-
-ANSWER:"""
-
-
-async def generate_with_guardrails(prompt: str) -> tuple[str, bool]:
+async def generate_with_guardrails(messages: list[dict]) -> tuple[str, bool]:
     """Generate answer, applying guardrails if available."""
     if guardrails:
         try:
-            response = await guardrails.generate_async(prompt=prompt)
+            response = await guardrails.generate_async(messages=messages)
             return response["content"], True
         except Exception as e:
             logger.warning(f"Guardrails failed, falling back to direct LLM: {e}")
 
     response = llm_client.chat.completions.create(
         model=MODEL_NAME,
-        messages=[{"role": "user", "content": prompt}],
+        messages=messages,
         max_tokens=1024,
-        temperature=0.3,
+        temperature=0.2,
+        top_p=0.9,
     )
     return response.choices[0].message.content, False
 
@@ -292,20 +319,64 @@ async def ask_question(request: QuestionRequest):
             guardrails_applied=False,
         )
 
-    prompt = build_prompt(request.question, context_chunks)
-    answer, guardrails_used = await generate_with_guardrails(prompt)
+    messages = build_messages(request.question, context_chunks)
+    answer, guardrails_used = await generate_with_guardrails(messages)
 
     return AnswerResponse(
         answer=answer,
         sources=[
             {
                 "source": c["source"],
+                "section": c.get("section_path") or c.get("payload", {}).get("section_path", ""),
                 "relevance": round(c.get("rerank_score", c.get("score", 0.0)), 4),
             }
             for c in context_chunks
         ],
         guardrails_applied=guardrails_used,
     )
+
+
+@app.post("/ask/stream")
+async def ask_question_stream(request: QuestionRequest):
+    """Streaming version of /ask. Server-Sent Events: tokens stream as generated."""
+    if not request.question.strip():
+        raise HTTPException(status_code=400, detail="Question cannot be empty")
+
+    context_chunks = retrieve_context(request.question, request.top_k)
+
+    def event_stream():
+        # First send the sources as a metadata event
+        sources = [
+            {
+                "source": c["source"],
+                "section": c.get("section_path", ""),
+                "relevance": round(c.get("rerank_score", c.get("score", 0.0)), 4),
+            }
+            for c in context_chunks
+        ]
+        yield f"data: {json.dumps({'type': 'sources', 'sources': sources})}\n\n"
+
+        if not context_chunks:
+            yield f"data: {json.dumps({'type': 'token', 'text': 'No relevant documents found.'})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            return
+
+        messages = build_messages(request.question, context_chunks)
+        stream = llm_client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            max_tokens=1024,
+            temperature=0.2,
+            top_p=0.9,
+            stream=True,
+        )
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content
+            if delta:
+                yield f"data: {json.dumps({'type': 'token', 'text': delta})}\n\n"
+        yield f"data: {json.dumps({'type': 'done'})}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
 @app.post("/ingest")

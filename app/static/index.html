@@ -456,24 +456,49 @@
     setLoading(true);
 
     try {
-      const res = await fetch('/ask', {
+      const res = await fetch('/ask/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: q }),
-        signal: AbortSignal.timeout(120000),
+        signal: AbortSignal.timeout(180000),
       });
+      if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
 
-      if (!res.ok) {
-        let detail = 'HTTP ' + res.status;
-        try { detail = (await res.json()).detail || detail; } catch {}
-        throw new Error(detail);
+      // Stop the "typing" indicator, create a live AI bubble
+      setLoading(false);
+      const { bubble, answerEl, finishWithSources } = createStreamingAIMsg();
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let receivedSources = [];
+      let accumulated = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() || '';
+        for (const evt of events) {
+          if (!evt.startsWith('data: ')) continue;
+          try {
+            const payload = JSON.parse(evt.slice(6));
+            if (payload.type === 'sources') {
+              receivedSources = payload.sources || [];
+            } else if (payload.type === 'token') {
+              accumulated += payload.text;
+              answerEl.textContent = accumulated;
+              scrollBottom();
+            } else if (payload.type === 'done') {
+              finishWithSources(receivedSources);
+            }
+          } catch {}
+        }
       }
-
-      const data = await res.json();
-      appendAIMsg(data.answer, data.sources || [], data.guardrails_applied);
+      finishWithSources(receivedSources);
     } catch (e) {
       showToast(e.message || 'Request failed. Please try again.');
-    } finally {
       setLoading(false);
     }
   }
@@ -532,6 +557,66 @@
       typingEl.remove();
       typingEl = null;
     }
+  }
+
+  function createStreamingAIMsg() {
+    const msgs = document.getElementById('messages');
+    const div = document.createElement('div');
+    div.className = 'msg ai';
+
+    const avatar = document.createElement('div');
+    avatar.className = 'avatar';
+    avatar.textContent = '🤖';
+
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+
+    const answerEl = document.createElement('div');
+    answerEl.className = 'answer-text';
+    answerEl.textContent = '';
+    bubble.appendChild(answerEl);
+
+    div.appendChild(avatar);
+    div.appendChild(bubble);
+    msgs.appendChild(div);
+    scrollBottom();
+
+    let sourcesAdded = false;
+    function finishWithSources(sources) {
+      if (sourcesAdded || !sources?.length) return;
+      sourcesAdded = true;
+      appendSourcesTo(bubble, sources);
+      scrollBottom();
+    }
+    return { bubble, answerEl, finishWithSources };
+  }
+
+  function appendSourcesTo(bubble, sources) {
+    const sourcesDiv = document.createElement('div');
+    sourcesDiv.className = 'sources';
+
+    const label = document.createElement('div');
+    label.className = 'sources-label';
+    label.textContent = '📄 Sources';
+    sourcesDiv.appendChild(label);
+
+    const chips = document.createElement('div');
+    chips.className = 'source-chips';
+
+    sources.forEach(s => {
+      const tag = document.createElement('span');
+      tag.className = 'source-tag';
+      const label = s.section ? `${s.source} · ${s.section}` : s.source;
+      const name = document.createTextNode(label + ' ');
+      const score = document.createElement('span');
+      score.className = 'source-score';
+      score.textContent = (s.relevance * 100).toFixed(1) + '%';
+      tag.appendChild(name);
+      tag.appendChild(score);
+      chips.appendChild(tag);
+    });
+    sourcesDiv.appendChild(chips);
+    bubble.appendChild(sourcesDiv);
   }
 
   function appendAIMsg(answer, sources, guardrailsApplied) {
